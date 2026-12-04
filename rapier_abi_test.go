@@ -30,8 +30,8 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 
 	layouts := lib.PodLayouts()
-	if len(layouts) != 5 {
-		t.Fatalf("pod layout count = %d, want 5", len(layouts))
+	if len(layouts) != 8 {
+		t.Fatalf("pod layout count = %d, want 8", len(layouts))
 	}
 	{
 		var v Vec2
@@ -61,8 +61,17 @@ func TestGeneratedABIContract(t *testing.T) {
 		}
 	}
 	{
+		var v JointHandle
+		if err := scarf.VerifyPodLayout(layouts[3], "JointHandle", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "index", Offset: unsafe.Offsetof(v.Index)},
+			{Name: "generation", Offset: unsafe.Offsetof(v.Generation)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
 		var v BodyState
-		if err := scarf.VerifyPodLayout(layouts[3], "BodyState", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+		if err := scarf.VerifyPodLayout(layouts[4], "BodyState", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
 			{Name: "index", Offset: unsafe.Offsetof(v.Index)},
 			{Name: "generation", Offset: unsafe.Offsetof(v.Generation)},
 			{Name: "x", Offset: unsafe.Offsetof(v.X)},
@@ -77,7 +86,7 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 	{
 		var v RayHit
-		if err := scarf.VerifyPodLayout(layouts[4], "RayHit", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+		if err := scarf.VerifyPodLayout(layouts[5], "RayHit", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
 			{Name: "body_index", Offset: unsafe.Offsetof(v.BodyIndex)},
 			{Name: "body_generation", Offset: unsafe.Offsetof(v.BodyGeneration)},
 			{Name: "toi", Offset: unsafe.Offsetof(v.Toi)},
@@ -85,6 +94,35 @@ func TestGeneratedABIContract(t *testing.T) {
 			{Name: "y", Offset: unsafe.Offsetof(v.Y)},
 			{Name: "normal_x", Offset: unsafe.Offsetof(v.NormalX)},
 			{Name: "normal_y", Offset: unsafe.Offsetof(v.NormalY)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var v CollisionEvent
+		if err := scarf.VerifyPodLayout(layouts[6], "CollisionEvent", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "collider1_index", Offset: unsafe.Offsetof(v.Collider1Index)},
+			{Name: "collider1_generation", Offset: unsafe.Offsetof(v.Collider1Generation)},
+			{Name: "collider2_index", Offset: unsafe.Offsetof(v.Collider2Index)},
+			{Name: "collider2_generation", Offset: unsafe.Offsetof(v.Collider2Generation)},
+			{Name: "started", Offset: unsafe.Offsetof(v.Started)},
+			{Name: "is_sensor", Offset: unsafe.Offsetof(v.IsSensor)},
+			{Name: "removed", Offset: unsafe.Offsetof(v.Removed)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var v ContactForceEvent
+		if err := scarf.VerifyPodLayout(layouts[7], "ContactForceEvent", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "collider1_index", Offset: unsafe.Offsetof(v.Collider1Index)},
+			{Name: "collider1_generation", Offset: unsafe.Offsetof(v.Collider1Generation)},
+			{Name: "collider2_index", Offset: unsafe.Offsetof(v.Collider2Index)},
+			{Name: "collider2_generation", Offset: unsafe.Offsetof(v.Collider2Generation)},
+			{Name: "total_force_x", Offset: unsafe.Offsetof(v.TotalForceX)},
+			{Name: "total_force_y", Offset: unsafe.Offsetof(v.TotalForceY)},
+			{Name: "total_force_magnitude", Offset: unsafe.Offsetof(v.TotalForceMagnitude)},
+			{Name: "max_force_magnitude", Offset: unsafe.Offsetof(v.MaxForceMagnitude)},
 		}); err != nil {
 			t.Fatal(err)
 		}

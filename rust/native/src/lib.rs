@@ -1,19 +1,24 @@
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod rapier {
+    use std::sync::mpsc::{self, Receiver};
     use std::sync::{Mutex, PoisonError};
 
     use rapier2d::dynamics::{
-        CCDSolver, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
-        RigidBody, RigidBodyBuilder, RigidBodyHandle as RapierBodyHandle, RigidBodySet,
-        RigidBodyType, SoftBodySet,
+        CCDSolver, FixedJointBuilder, ImpulseJointHandle, ImpulseJointSet, IntegrationParameters,
+        IslandManager, MultibodyJointSet, PrismaticJointBuilder, RevoluteJointBuilder, RigidBody,
+        RigidBodyBuilder, RigidBodyHandle as RapierBodyHandle, RigidBodySet, RigidBodyType,
+        SoftBodySet, SpringJointBuilder,
     };
     use rapier2d::geometry::{
-        ColliderBuilder, ColliderHandle as RapierColliderHandle, ColliderSet, DefaultBroadPhase,
-        NarrowPhase, Ray,
+        ColliderBuilder, ColliderHandle as RapierColliderHandle, ColliderSet,
+        CollisionEvent as RapierCollisionEvent, ContactForceEvent as RapierContactForceEvent,
+        DefaultBroadPhase, Group, InteractionGroups, InteractionTestMode, NarrowPhase, Ray,
+        SharedShape,
     };
     use rapier2d::math::{Pose, Vector};
-    use rapier2d::pipeline::{PhysicsPipeline, QueryFilter};
+    use rapier2d::parry::query::ShapeCastOptions;
+    use rapier2d::pipeline::{ActiveEvents, ChannelEventCollector, PhysicsPipeline, QueryFilter};
 
     #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +37,13 @@ pub mod rapier {
     #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ColliderHandle {
+        pub index: u32,
+        pub generation: u32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct JointHandle {
         pub index: u32,
         pub generation: u32,
     }
@@ -61,6 +73,31 @@ pub mod rapier {
         pub normal_y: f32,
     }
 
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CollisionEvent {
+        pub collider1_index: u32,
+        pub collider1_generation: u32,
+        pub collider2_index: u32,
+        pub collider2_generation: u32,
+        pub started: bool,
+        pub is_sensor: bool,
+        pub removed: bool,
+    }
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ContactForceEvent {
+        pub collider1_index: u32,
+        pub collider1_generation: u32,
+        pub collider2_index: u32,
+        pub collider2_generation: u32,
+        pub total_force_x: f32,
+        pub total_force_y: f32,
+        pub total_force_magnitude: f32,
+        pub max_force_magnitude: f32,
+    }
+
     #[scarf(export)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BodyType {
@@ -71,11 +108,14 @@ pub mod rapier {
     }
 
     #[scarf(export)]
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Shape {
         Ball { radius: f32 },
         Cuboid { half_width: f32, half_height: f32 },
         CapsuleY { half_height: f32, radius: f32 },
+        ConvexPolygon { points: Vec<Vec2> },
+        Polyline { vertices: Vec<Vec2>, closed: bool },
+        Segment { a: Vec2, b: Vec2 },
     }
 
     #[scarf(export)]
@@ -83,6 +123,7 @@ pub mod rapier {
     pub enum RapierError {
         InvalidBody,
         InvalidCollider,
+        InvalidJoint,
         InvalidShape(String),
         BufferTooSmall { need: usize, got: usize },
     }
@@ -102,13 +143,17 @@ pub mod rapier {
     }
 
     #[scarf(record)]
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct ColliderDesc {
         pub shape: Shape,
         pub density: f32,
         pub friction: f32,
         pub restitution: f32,
         pub is_sensor: bool,
+        pub membership: u32,
+        pub filter: u32,
+        pub enable_collision_events: bool,
+        pub enable_contact_force_events: bool,
     }
 
     struct WorldState {
@@ -123,11 +168,20 @@ pub mod rapier {
         multibody_joints: MultibodyJointSet,
         soft_bodies: SoftBodySet,
         ccd_solver: CCDSolver,
+        event_collector: ChannelEventCollector,
+        collision_recv: Receiver<RapierCollisionEvent>,
+        contact_force_recv: Receiver<RapierContactForceEvent>,
         gravity: Vector,
     }
 
     impl WorldState {
         fn new(gravity: Vec2) -> Self {
+            let (collision_send, collision_recv) = mpsc::channel();
+            let (contact_force_send, contact_force_recv) = mpsc::channel();
+            let (soft_body_tear_send, _soft_body_tear_recv) = mpsc::channel();
+            let event_collector =
+                ChannelEventCollector::new(collision_send, contact_force_send, soft_body_tear_send);
+
             Self {
                 physics_pipeline: PhysicsPipeline::new(),
                 integration_parameters: IntegrationParameters::default(),
@@ -140,6 +194,9 @@ pub mod rapier {
                 multibody_joints: MultibodyJointSet::new(),
                 soft_bodies: SoftBodySet::new(),
                 ccd_solver: CCDSolver::new(),
+                event_collector,
+                collision_recv,
+                contact_force_recv,
                 gravity: Vector::new(gravity.x, gravity.y),
             }
         }
@@ -158,7 +215,7 @@ pub mod rapier {
                 &mut self.soft_bodies,
                 &mut self.ccd_solver,
                 &(),
-                &(),
+                &self.event_collector,
             );
         }
     }
@@ -182,6 +239,15 @@ pub mod rapier {
         ColliderHandle { index, generation }
     }
 
+    fn joint_handle_from_rapier(handle: ImpulseJointHandle) -> JointHandle {
+        let (index, generation) = handle.into_raw_parts();
+        JointHandle { index, generation }
+    }
+
+    fn joint_handle_to_rapier(handle: JointHandle) -> ImpulseJointHandle {
+        ImpulseJointHandle::from_raw_parts(handle.index, handle.generation)
+    }
+
     fn body_to_state(handle: BodyHandle, rb: &RigidBody) -> BodyState {
         let pos = rb.translation();
         let vel = rb.linvel();
@@ -197,15 +263,15 @@ pub mod rapier {
         }
     }
 
-    fn build_collider(desc: ColliderDesc) -> Result<ColliderBuilder, RapierError> {
-        let builder = match desc.shape {
+    fn build_shared_shape(shape: Shape) -> Result<SharedShape, RapierError> {
+        match shape {
             Shape::Ball { radius } => {
                 if !radius.is_finite() || radius <= 0.0 {
                     return Err(RapierError::InvalidShape(
                         "ball radius must be finite and positive".to_string(),
                     ));
                 }
-                ColliderBuilder::ball(radius)
+                Ok(SharedShape::ball(radius))
             }
             Shape::Cuboid {
                 half_width,
@@ -220,7 +286,7 @@ pub mod rapier {
                         "cuboid half extents must be finite and positive".to_string(),
                     ));
                 }
-                ColliderBuilder::cuboid(half_width, half_height)
+                Ok(SharedShape::cuboid(half_width, half_height))
             }
             Shape::CapsuleY {
                 half_height,
@@ -235,15 +301,106 @@ pub mod rapier {
                         "capsule half_height must be finite and non-negative, radius must be finite and positive".to_string(),
                     ));
                 }
-                ColliderBuilder::capsule_y(half_height, radius)
+                Ok(SharedShape::capsule_y(half_height, radius))
             }
-        };
+            Shape::ConvexPolygon { points } => {
+                if points.len() < 3 {
+                    return Err(RapierError::InvalidShape(
+                        "convex polygon requires at least 3 points".to_string(),
+                    ));
+                }
+                let mut vecs = Vec::with_capacity(points.len());
+                for p in points {
+                    if !p.x.is_finite() || !p.y.is_finite() {
+                        return Err(RapierError::InvalidShape(
+                            "convex polygon points must be finite".to_string(),
+                        ));
+                    }
+                    vecs.push(Vector::new(p.x, p.y));
+                }
+                SharedShape::convex_hull(&vecs).ok_or_else(|| {
+                    RapierError::InvalidShape(
+                        "points do not form a valid convex polygon".to_string(),
+                    )
+                })
+            }
+            Shape::Polyline { vertices, closed } => {
+                let min_verts = if closed { 3 } else { 2 };
+                if vertices.len() < min_verts {
+                    return Err(RapierError::InvalidShape(format!(
+                        "polyline requires at least {min_verts} vertices"
+                    )));
+                }
+                let Ok(count) = u32::try_from(vertices.len()) else {
+                    return Err(RapierError::InvalidShape(
+                        "polyline has too many vertices".to_string(),
+                    ));
+                };
+                let mut vecs = Vec::with_capacity(vertices.len());
+                for v in vertices {
+                    if !v.x.is_finite() || !v.y.is_finite() {
+                        return Err(RapierError::InvalidShape(
+                            "polyline vertices must be finite".to_string(),
+                        ));
+                    }
+                    vecs.push(Vector::new(v.x, v.y));
+                }
+                let indices = if closed {
+                    let mut idx = Vec::with_capacity(vecs.len());
+                    for i in 1..count {
+                        idx.push([i - 1, i]);
+                    }
+                    idx.push([count - 1, 0]);
+                    Some(idx)
+                } else {
+                    None
+                };
+                Ok(SharedShape::polyline(vecs, indices))
+            }
+            Shape::Segment { a, b } => {
+                if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                    return Err(RapierError::InvalidShape(
+                        "segment endpoints must be finite".to_string(),
+                    ));
+                }
+                Ok(SharedShape::segment(
+                    Vector::new(a.x, a.y),
+                    Vector::new(b.x, b.y),
+                ))
+            }
+        }
+    }
 
-        Ok(builder
+    fn build_collider(desc: ColliderDesc) -> Result<ColliderBuilder, RapierError> {
+        let shape = build_shared_shape(desc.shape)?;
+
+        let membership = if desc.membership == 0 {
+            Group::ALL
+        } else {
+            Group::from_bits_truncate(desc.membership)
+        };
+        let filter = if desc.filter == 0 {
+            Group::ALL
+        } else {
+            Group::from_bits_truncate(desc.filter)
+        };
+        let groups = InteractionGroups::new(membership, filter, InteractionTestMode::And);
+
+        let mut active_events = ActiveEvents::empty();
+        if desc.enable_collision_events || desc.is_sensor {
+            active_events |= ActiveEvents::COLLISION_EVENTS;
+        }
+        if desc.enable_contact_force_events {
+            active_events |= ActiveEvents::CONTACT_FORCE_EVENTS;
+        }
+
+        Ok(ColliderBuilder::new(shape)
             .density(desc.density)
             .friction(desc.friction)
             .restitution(desc.restitution)
-            .sensor(desc.is_sensor))
+            .sensor(desc.is_sensor)
+            .collision_groups(groups)
+            .active_events(active_events))
     }
 
     impl World {
@@ -359,6 +516,174 @@ pub mod rapier {
         }
 
         #[scarf(export)]
+        pub fn drain_collision_events(&self) -> Vec<CollisionEvent> {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut events = Vec::new();
+            while let Ok(ev) = state.collision_recv.try_recv() {
+                let (collider1_index, collider1_generation) = ev.collider1().into_raw_parts();
+                let (collider2_index, collider2_generation) = ev.collider2().into_raw_parts();
+                events.push(CollisionEvent {
+                    collider1_index,
+                    collider1_generation,
+                    collider2_index,
+                    collider2_generation,
+                    started: ev.started(),
+                    is_sensor: ev.sensor(),
+                    removed: ev.removed(),
+                });
+            }
+            events
+        }
+
+        #[scarf(export)]
+        pub fn drain_contact_force_events(&self) -> Vec<ContactForceEvent> {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut events = Vec::new();
+            while let Ok(ev) = state.contact_force_recv.try_recv() {
+                let (collider1_index, collider1_generation) = ev.collider1.into_raw_parts();
+                let (collider2_index, collider2_generation) = ev.collider2.into_raw_parts();
+                events.push(ContactForceEvent {
+                    collider1_index,
+                    collider1_generation,
+                    collider2_index,
+                    collider2_generation,
+                    total_force_x: ev.total_force.x,
+                    total_force_y: ev.total_force.y,
+                    total_force_magnitude: ev.total_force_magnitude,
+                    max_force_magnitude: ev.max_force_magnitude,
+                });
+            }
+            events
+        }
+
+        #[scarf(export)]
+        pub fn add_revolute_joint(
+            &self,
+            body1: BodyHandle,
+            body2: BodyHandle,
+            anchor1: Vec2,
+            anchor2: Vec2,
+        ) -> Result<JointHandle, RapierError> {
+            let b1 = body_handle_to_rapier(body1);
+            let b2 = body_handle_to_rapier(body2);
+            let joint = RevoluteJointBuilder::new()
+                .local_anchor1(Vector::new(anchor1.x, anchor1.y))
+                .local_anchor2(Vector::new(anchor2.x, anchor2.y))
+                .build();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.bodies.contains(b1) || !state.bodies.contains(b2) {
+                return Err(RapierError::InvalidBody);
+            }
+            let handle = state.impulse_joints.insert(b1, b2, joint, true);
+            Ok(joint_handle_from_rapier(handle))
+        }
+
+        #[scarf(export)]
+        pub fn add_fixed_joint(
+            &self,
+            body1: BodyHandle,
+            body2: BodyHandle,
+            anchor1: Vec2,
+            anchor2: Vec2,
+        ) -> Result<JointHandle, RapierError> {
+            let b1 = body_handle_to_rapier(body1);
+            let b2 = body_handle_to_rapier(body2);
+            let joint = FixedJointBuilder::new()
+                .local_anchor1(Vector::new(anchor1.x, anchor1.y))
+                .local_anchor2(Vector::new(anchor2.x, anchor2.y))
+                .build();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.bodies.contains(b1) || !state.bodies.contains(b2) {
+                return Err(RapierError::InvalidBody);
+            }
+            let handle = state.impulse_joints.insert(b1, b2, joint, true);
+            Ok(joint_handle_from_rapier(handle))
+        }
+
+        #[scarf(export)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn add_prismatic_joint(
+            &self,
+            body1: BodyHandle,
+            body2: BodyHandle,
+            axis: Vec2,
+            anchor1: Vec2,
+            anchor2: Vec2,
+            min_limit: f32,
+            max_limit: f32,
+        ) -> Result<JointHandle, RapierError> {
+            let b1 = body_handle_to_rapier(body1);
+            let b2 = body_handle_to_rapier(body2);
+            let axis_vec = Vector::new(axis.x, axis.y)
+                .try_normalize()
+                .ok_or(RapierError::InvalidJoint)?;
+            let mut builder = PrismaticJointBuilder::new(axis_vec)
+                .local_anchor1(Vector::new(anchor1.x, anchor1.y))
+                .local_anchor2(Vector::new(anchor2.x, anchor2.y));
+            if !min_limit.is_nan()
+                && !max_limit.is_nan()
+                && min_limit <= max_limit
+                && (min_limit.is_finite() || max_limit.is_finite())
+            {
+                builder = builder.limits([min_limit, max_limit]);
+            }
+            let joint = builder.build();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.bodies.contains(b1) || !state.bodies.contains(b2) {
+                return Err(RapierError::InvalidBody);
+            }
+            let handle = state.impulse_joints.insert(b1, b2, joint, true);
+            Ok(joint_handle_from_rapier(handle))
+        }
+
+        #[scarf(export)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn add_spring_joint(
+            &self,
+            body1: BodyHandle,
+            body2: BodyHandle,
+            rest_length: f32,
+            stiffness: f32,
+            damping: f32,
+            anchor1: Vec2,
+            anchor2: Vec2,
+        ) -> Result<JointHandle, RapierError> {
+            if !rest_length.is_finite()
+                || rest_length < 0.0
+                || !stiffness.is_finite()
+                || stiffness < 0.0
+                || !damping.is_finite()
+                || damping < 0.0
+            {
+                return Err(RapierError::InvalidJoint);
+            }
+            let b1 = body_handle_to_rapier(body1);
+            let b2 = body_handle_to_rapier(body2);
+            let joint = SpringJointBuilder::new(rest_length, stiffness, damping)
+                .local_anchor1(Vector::new(anchor1.x, anchor1.y))
+                .local_anchor2(Vector::new(anchor2.x, anchor2.y))
+                .build();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.bodies.contains(b1) || !state.bodies.contains(b2) {
+                return Err(RapierError::InvalidBody);
+            }
+            let handle = state.impulse_joints.insert(b1, b2, joint, true);
+            Ok(joint_handle_from_rapier(handle))
+        }
+
+        #[scarf(export)]
+        pub fn remove_joint(&self, handle: JointHandle, wake_up: bool) -> Result<(), RapierError> {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = state
+                .impulse_joints
+                .remove(joint_handle_to_rapier(handle), wake_up);
+            if removed.is_none() {
+                return Err(RapierError::InvalidJoint);
+            }
+            Ok(())
+        }
+
+        #[scarf(export)]
         pub fn body_state(&self, handle: BodyHandle) -> Result<BodyState, RapierError> {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let rb = state
@@ -437,6 +762,21 @@ pub mod rapier {
         }
 
         #[scarf(export)]
+        pub fn set_ccd_enabled(
+            &self,
+            handle: BodyHandle,
+            enabled: bool,
+        ) -> Result<(), RapierError> {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let rb = state
+                .bodies
+                .get_mut(body_handle_to_rapier(handle))
+                .ok_or(RapierError::InvalidBody)?;
+            rb.enable_ccd(enabled);
+            Ok(())
+        }
+
+        #[scarf(export)]
         pub fn apply_impulse(&self, handle: BodyHandle, impulse: Vec2) -> Result<(), RapierError> {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let rb = state
@@ -493,6 +833,73 @@ pub mod rapier {
         }
 
         #[scarf(export)]
+        pub fn intersections_with_point(&self, point: Vec2) -> Vec<ColliderHandle> {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return Vec::new();
+            }
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let qp = state.broad_phase.as_query_pipeline(
+                state.narrow_phase.query_dispatcher(),
+                &state.bodies,
+                &state.colliders,
+                QueryFilter::default(),
+            );
+            qp.intersect_point(Vector::new(point.x, point.y))
+                .map(|(ch, _)| collider_handle_from_rapier(ch))
+                .collect()
+        }
+
+        #[scarf(export)]
+        pub fn cast_shape(
+            &self,
+            shape: Shape,
+            origin: Vec2,
+            rotation: f32,
+            vel: Vec2,
+            max_toi: f32,
+        ) -> Option<RayHit> {
+            if !origin.x.is_finite()
+                || !origin.y.is_finite()
+                || !rotation.is_finite()
+                || !vel.x.is_finite()
+                || !vel.y.is_finite()
+                || (vel.x == 0.0 && vel.y == 0.0)
+                || max_toi < 0.0
+                || max_toi.is_nan()
+            {
+                return None;
+            }
+            let shared_shape = build_shared_shape(shape).ok()?;
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let qp = state.broad_phase.as_query_pipeline(
+                state.narrow_phase.query_dispatcher(),
+                &state.bodies,
+                &state.colliders,
+                QueryFilter::default(),
+            );
+            let shape_pos = Pose::new(Vector::new(origin.x, origin.y), rotation);
+            let shape_vel = Vector::new(vel.x, vel.y);
+            let options = ShapeCastOptions::with_max_time_of_impact(max_toi);
+            let (collider_handle, hit) =
+                qp.cast_shape(&shape_pos, shape_vel, shared_shape.as_ref(), options)?;
+            let (body_index, body_generation) = state
+                .colliders
+                .get(collider_handle)
+                .and_then(|co| co.parent())
+                .map(RapierBodyHandle::into_raw_parts)
+                .unwrap_or((u32::MAX, u32::MAX));
+            Some(RayHit {
+                body_index,
+                body_generation,
+                toi: hit.time_of_impact,
+                x: hit.witness1.x,
+                y: hit.witness1.y,
+                normal_x: hit.normal1.x,
+                normal_y: hit.normal1.y,
+            })
+        }
+
+        #[scarf(export)]
         pub fn body_count(&self) -> usize {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.bodies.len()
@@ -503,8 +910,8 @@ pub mod rapier {
 #[cfg(test)]
 mod tests {
     use super::rapier::{
-        BodyHandle, BodyState, BodyType, ColliderDesc, RapierError, RigidBodyDesc, Shape, Vec2,
-        World,
+        BodyHandle, BodyState, BodyType, ColliderDesc, JointHandle, RapierError, RigidBodyDesc,
+        Shape, Vec2, World,
     };
 
     fn dynamic_body(x: f32, y: f32) -> RigidBodyDesc {
@@ -528,27 +935,32 @@ mod tests {
         }
     }
 
-    fn ball_collider(radius: f32, restitution: f32) -> ColliderDesc {
+    fn collider(shape: Shape, restitution: f32) -> ColliderDesc {
         ColliderDesc {
-            shape: Shape::Ball { radius },
+            shape,
             density: 1.0,
             friction: 0.5,
             restitution,
             is_sensor: false,
+            membership: 0,
+            filter: 0,
+            enable_collision_events: false,
+            enable_contact_force_events: false,
         }
     }
 
+    fn ball_collider(radius: f32, restitution: f32) -> ColliderDesc {
+        collider(Shape::Ball { radius }, restitution)
+    }
+
     fn box_collider(half_width: f32, half_height: f32, restitution: f32) -> ColliderDesc {
-        ColliderDesc {
-            shape: Shape::Cuboid {
+        collider(
+            Shape::Cuboid {
                 half_width,
                 half_height,
             },
-            density: 1.0,
-            friction: 0.5,
             restitution,
-            is_sensor: false,
-        }
+        )
     }
 
     #[test]
@@ -638,6 +1050,7 @@ mod tests {
         // Impulse + batch read.
         let mover = world.add_body(dynamic_body(0.0, 0.0));
         world.add_collider(mover, ball_collider(0.5, 0.0)).unwrap();
+        world.set_ccd_enabled(mover, true).unwrap();
         world
             .apply_impulse(mover, Vec2 { x: 10.0, y: 0.0 })
             .unwrap();
@@ -688,6 +1101,272 @@ mod tests {
     }
 
     #[test]
+    fn collision_sensor_and_contact_force_events() {
+        let world = World::new(Vec2 { x: 0.0, y: -9.81 });
+        let floor = world.add_body(fixed_body(0.0, -0.5));
+        let mut floor_col = box_collider(10.0, 0.5, 0.0);
+        floor_col.enable_collision_events = true;
+        floor_col.enable_contact_force_events = true;
+        let floor_ch = world.add_collider(floor, floor_col).unwrap();
+
+        // Sensor zone hovering above the floor.
+        let sensor_body = world.add_body(fixed_body(0.0, 2.0));
+        let mut sensor_col = box_collider(2.0, 0.5, 0.0);
+        sensor_col.is_sensor = true;
+        let sensor_ch = world.add_collider(sensor_body, sensor_col).unwrap();
+
+        let ball = world.add_body(dynamic_body(0.0, 4.0));
+        let mut ball_col = ball_collider(0.5, 0.0);
+        ball_col.enable_collision_events = true;
+        ball_col.enable_contact_force_events = true;
+        let ball_ch = world.add_collider(ball, ball_col).unwrap();
+
+        world.step_n(180);
+
+        let collisions = world.drain_collision_events();
+        assert!(
+            collisions.iter().any(|ev| {
+                ev.started
+                    && ev.is_sensor
+                    && ((ev.collider1_index == sensor_ch.index
+                        && ev.collider2_index == ball_ch.index)
+                        || (ev.collider1_index == ball_ch.index
+                            && ev.collider2_index == sensor_ch.index))
+            }),
+            "expected sensor collision start event, got {collisions:?}"
+        );
+        assert!(
+            collisions.iter().any(|ev| {
+                ev.started
+                    && !ev.is_sensor
+                    && ((ev.collider1_index == floor_ch.index
+                        && ev.collider2_index == ball_ch.index)
+                        || (ev.collider1_index == ball_ch.index
+                            && ev.collider2_index == floor_ch.index))
+            }),
+            "expected solid collision start event, got {collisions:?}"
+        );
+        assert!(world.drain_collision_events().is_empty());
+
+        let forces = world.drain_contact_force_events();
+        assert!(
+            forces.iter().any(|ev| ev.total_force_magnitude > 0.0),
+            "expected positive contact force event, got {forces:?}"
+        );
+        assert!(world.drain_contact_force_events().is_empty());
+    }
+
+    #[test]
+    fn joints_constrain_bodies() {
+        let world = World::new(Vec2 { x: 0.0, y: -9.81 });
+        let anchor = world.add_body(fixed_body(0.0, 5.0));
+        let bob = world.add_body(dynamic_body(2.0, 5.0));
+        world.add_collider(bob, ball_collider(0.5, 0.0)).unwrap();
+
+        let rev = world
+            .add_revolute_joint(
+                anchor,
+                bob,
+                Vec2 { x: 0.0, y: 0.0 },
+                Vec2 { x: -2.0, y: 0.0 },
+            )
+            .unwrap();
+        world.step_n(60);
+        let st = world.body_state(bob).unwrap();
+        let dist = (st.x * st.x + (st.y - 5.0) * (st.y - 5.0)).sqrt();
+        assert!(
+            (dist - 2.0).abs() < 0.15,
+            "revolute joint should maintain ~2.0 radius, got {dist}"
+        );
+
+        world.remove_joint(rev, true).unwrap();
+        assert_eq!(
+            world.remove_joint(rev, true),
+            Err(RapierError::InvalidJoint)
+        );
+        assert_eq!(
+            world.remove_joint(
+                JointHandle {
+                    index: 99,
+                    generation: 99
+                },
+                true
+            ),
+            Err(RapierError::InvalidJoint)
+        );
+
+        let fixed_other = world.add_body(dynamic_body(0.0, 3.0));
+        world
+            .add_collider(fixed_other, ball_collider(0.4, 0.0))
+            .unwrap();
+        let _fj = world
+            .add_fixed_joint(
+                anchor,
+                fixed_other,
+                Vec2 { x: 0.0, y: -2.0 },
+                Vec2 { x: 0.0, y: 0.0 },
+            )
+            .unwrap();
+
+        let slider = world.add_body(dynamic_body(0.0, 5.0));
+        world.add_collider(slider, ball_collider(0.3, 0.0)).unwrap();
+        let _pj = world
+            .add_prismatic_joint(
+                anchor,
+                slider,
+                Vec2 { x: 0.0, y: 1.0 },
+                Vec2 { x: 0.0, y: 0.0 },
+                Vec2 { x: 0.0, y: 0.0 },
+                -1.0,
+                1.0,
+            )
+            .unwrap();
+
+        let spring_bob = world.add_body(dynamic_body(3.0, 5.0));
+        world
+            .add_collider(spring_bob, ball_collider(0.5, 0.0))
+            .unwrap();
+        let _sj = world
+            .add_spring_joint(
+                anchor,
+                spring_bob,
+                2.0,
+                50.0,
+                5.0,
+                Vec2 { x: 3.0, y: 0.0 },
+                Vec2 { x: 0.0, y: 0.0 },
+            )
+            .unwrap();
+
+        world.step_n(90);
+        let fixed_st = world.body_state(fixed_other).unwrap();
+        assert!(
+            (fixed_st.y - 3.0).abs() < 0.1,
+            "fixed joint should keep body near y=3.0, got {}",
+            fixed_st.y
+        );
+        let slider_st = world.body_state(slider).unwrap();
+        assert!(
+            slider_st.y >= 3.85 && slider_st.y <= 6.15,
+            "prismatic joint should clamp y within [4, 6], got {}",
+            slider_st.y
+        );
+        let spring_st = world.body_state(spring_bob).unwrap();
+        assert!(
+            spring_st.y > 1.0,
+            "spring joint should suspend body above free-fall, got y={}",
+            spring_st.y
+        );
+    }
+
+    #[test]
+    fn collision_groups_and_complex_shapes_and_spatial_queries() {
+        let world = World::new(Vec2 { x: 0.0, y: -9.81 });
+
+        // Floor on layer 2 (bit 1).
+        let floor = world.add_body(fixed_body(0.0, 0.0));
+        let mut floor_desc = box_collider(10.0, 0.5, 0.0);
+        floor_desc.membership = 1 << 1;
+        floor_desc.filter = 1 << 1;
+        let floor_ch = world.add_collider(floor, floor_desc).unwrap();
+
+        // Ball on layer 1 (bit 0) should pass right through layer 2 floor.
+        let ghost = world.add_body(dynamic_body(0.0, 2.0));
+        let mut ghost_desc = ball_collider(0.5, 0.0);
+        ghost_desc.membership = 1 << 0;
+        ghost_desc.filter = 1 << 0;
+        world.add_collider(ghost, ghost_desc).unwrap();
+
+        // Convex polygon on layer 2 should rest on layer 2 floor.
+        let poly_body = world.add_body(dynamic_body(3.0, 3.0));
+        let mut poly_desc = collider(
+            Shape::ConvexPolygon {
+                points: vec![
+                    Vec2 { x: -0.5, y: -0.5 },
+                    Vec2 { x: 0.5, y: -0.5 },
+                    Vec2 { x: 0.0, y: 0.5 },
+                ],
+            },
+            0.0,
+        );
+        poly_desc.membership = 1 << 1;
+        poly_desc.filter = 1 << 1;
+        world.add_collider(poly_body, poly_desc).unwrap();
+
+        // Segment and polyline shapes build cleanly.
+        let wall = world.add_body(fixed_body(-6.0, 0.0));
+        world
+            .add_collider(
+                wall,
+                collider(
+                    Shape::Segment {
+                        a: Vec2 { x: 0.0, y: -2.0 },
+                        b: Vec2 { x: 0.0, y: 2.0 },
+                    },
+                    0.0,
+                ),
+            )
+            .unwrap();
+        let ring = world.add_body(fixed_body(8.0, 5.0));
+        world
+            .add_collider(
+                ring,
+                collider(
+                    Shape::Polyline {
+                        vertices: vec![
+                            Vec2 { x: -1.0, y: -1.0 },
+                            Vec2 { x: 1.0, y: -1.0 },
+                            Vec2 { x: 0.0, y: 1.0 },
+                        ],
+                        closed: true,
+                    },
+                    0.0,
+                ),
+            )
+            .unwrap();
+
+        // Point intersection query hits the floor at origin.
+        let hits = world.intersections_with_point(Vec2 { x: 0.0, y: 0.0 });
+        assert!(
+            hits.contains(&floor_ch),
+            "expected floor collider in point intersections, got {hits:?}"
+        );
+
+        // Shape cast downward hits the floor top at y = 0.5 (ball radius 0.5 ->
+        // toi = 4.0).
+        let cast = world
+            .cast_shape(
+                Shape::Ball { radius: 0.5 },
+                Vec2 { x: -3.0, y: 5.0 },
+                0.0,
+                Vec2 { x: 0.0, y: -1.0 },
+                10.0,
+            )
+            .expect("expected cast_shape hit");
+        assert_eq!(cast.body_index, floor.index);
+        assert!((cast.toi - 4.0).abs() < 1e-3, "toi = {}", cast.toi);
+        assert!(
+            (cast.normal_y - 1.0).abs() < 1e-3,
+            "normal_y = {}",
+            cast.normal_y
+        );
+
+        world.step_n(120);
+        let ghost_st = world.body_state(ghost).unwrap();
+        assert!(
+            ghost_st.y < -2.0,
+            "layer 1 ball should fall through layer 2 floor, got y={}",
+            ghost_st.y
+        );
+        let poly_st = world.body_state(poly_body).unwrap();
+        assert!(
+            poly_st.y > 0.4 && poly_st.y < 1.5,
+            "layer 2 polygon should rest on layer 2 floor, got y={}",
+            poly_st.y
+        );
+    }
+
+    #[test]
     fn invalid_shape_returns_error() {
         let world = World::new(Vec2 { x: 0.0, y: -9.81 });
         let body = world.add_body(dynamic_body(0.0, 0.0));
@@ -702,16 +1381,54 @@ mod tests {
         assert!(matches!(
             world.add_collider(
                 body,
-                ColliderDesc {
-                    shape: Shape::CapsuleY {
+                collider(
+                    Shape::CapsuleY {
                         half_height: -0.5,
                         radius: 0.5,
                     },
-                    density: 1.0,
-                    friction: 0.5,
-                    restitution: 0.0,
-                    is_sensor: false,
-                }
+                    0.0,
+                )
+            ),
+            Err(RapierError::InvalidShape(_))
+        ));
+        assert!(matches!(
+            world.add_collider(
+                body,
+                collider(
+                    Shape::ConvexPolygon {
+                        points: vec![Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 1.0, y: 0.0 }],
+                    },
+                    0.0,
+                )
+            ),
+            Err(RapierError::InvalidShape(_))
+        ));
+        assert!(matches!(
+            world.add_collider(
+                body,
+                collider(
+                    Shape::Polyline {
+                        vertices: vec![Vec2 { x: 0.0, y: 0.0 }],
+                        closed: false,
+                    },
+                    0.0,
+                )
+            ),
+            Err(RapierError::InvalidShape(_))
+        ));
+        assert!(matches!(
+            world.add_collider(
+                body,
+                collider(
+                    Shape::Segment {
+                        a: Vec2 {
+                            x: f32::NAN,
+                            y: 0.0,
+                        },
+                        b: Vec2 { x: 1.0, y: 0.0 },
+                    },
+                    0.0,
+                )
             ),
             Err(RapierError::InvalidShape(_))
         ));

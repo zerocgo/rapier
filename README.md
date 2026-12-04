@@ -5,7 +5,15 @@
 
 Zero-`cgo` Go bindings for [`rapier2d`](https://rapier.rs/) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Simulates 2D rigid-body physics, collisions, impulses, and raycasts with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Simulates 2D rigid-body physics, collisions, sensors, contact forces, joints, collision layers, complex shapes, impulses, CCD, raycasts, and shape casts with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+
+#### Features
+
+- **Bodies & Colliders**: Dynamic (`BodyTypeDynamic`), fixed (`BodyTypeFixed`), and kinematic rigid bodies; ball, cuboid, capsule, convex polygon, polyline, and segment shapes; per-collider collision group bitmasks (`Membership`, `Filter`) and continuous collision detection (`SetCcdEnabled`).
+- **Events**: Collision start/stop events (including sensor trigger zones via `SensorBox`/`SensorBall`) via `DrainCollisionEvents`, and contact force magnitudes via `DrainContactForceEvents`.
+- **Joints**: Revolute (`AddRevoluteJoint`), fixed (`AddFixedJoint`), prismatic with limits (`AddPrismaticJoint`), and spring (`AddSpringJoint`) joints with `RemoveJoint`.
+- **Spatial Queries**: `CastRay`, `CastShape`, and `IntersectionsWithPoint`.
+- **Zero-Copy Batch Sync**: `BodyStatesInto` reads all body transforms and velocities into a pre-allocated slice in a single FFI call.
 
 #### Usage
 
@@ -18,13 +26,25 @@ world := rapier.NewWorld(rapier.Vec2{X: 0, Y: -9.81})
 defer world.Close()
 
 floor := world.AddBody(rapier.DefaultFixedBody(0, -0.5))
-_, _ = world.AddCollider(floor, rapier.BoxCollider(10, 0.5))
+floorDesc := rapier.BoxCollider(10, 0.5)
+floorDesc.EnableCollisionEvents = true
+floorDesc.EnableContactForceEvents = true
+_, _ = world.AddCollider(floor, floorDesc)
+
+sensor := world.AddBody(rapier.DefaultFixedBody(0, 2))
+_, _ = world.AddCollider(sensor, rapier.SensorBox(2, 0.5))
 
 ball := world.AddBody(rapier.DefaultDynamicBody(0, 5))
-_, _ = world.AddCollider(ball, rapier.BallCollider(0.5))
+ballDesc := rapier.BallCollider(0.5)
+ballDesc.EnableCollisionEvents = true
+_, _ = world.AddCollider(ball, ballDesc)
 
 // Run multiple substeps in a single FFI call:
 world.StepN(120)
+
+for _, ev := range world.DrainCollisionEvents() {
+	fmt.Printf("collision started=%v sensor=%v\n", ev.Started, ev.IsSensor)
+}
 
 state, err := world.BodyState(ball)
 if err != nil {
