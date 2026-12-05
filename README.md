@@ -55,6 +55,16 @@ fmt.Printf("ball position: (%.2f, %.2f)\n", state.X, state.Y)
 
 For zero-copy per-frame transform sync, pass pre-allocated `[]BodyHandle` and `[]BodyState` slices to `world.BodyStatesInto(handles, out)` to read all body poses and velocities in one FFI call without heap allocations.
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 100 dynamic ball rigid bodies + static floor, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
+
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| `Step()` + `BodyStatesInto` (100 bodies) | `1.66 µs` | `0 B` (`0 allocs`) |
+| `StepN(60)` (1 second at 60 Hz, 100 bodies) | `55.6 µs` | `0 B` (`0 allocs`) |
+| `CastRay` across 100 colliders | `133 ns` | `0 B` (`0 allocs`) |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
